@@ -10,18 +10,30 @@ Champ obligatoire : date d'arrêté (liste déroulante, dernière disponible
 par défaut). Filtres facultatifs : matricule client, code type compte,
 statut compte, et localisation hiérarchique (Mutuelle -> Agence ->
 Bureau).
+
+Export Excel (ajouté le 31/12/2026, à la demande de l'utilisateur) : une
+feuille "Récap" est ajoutée en première position, avant la feuille de
+détail — 4 petits tableaux empilés (nombre de comptes + solde débiteur
+total par tranche de durée, par mutuelle, par agence, par bureau),
+construits directement à partir du résultat déjà filtré (pas de requête
+SQL séparée, contrairement à l'État des provisions qui doit exclure ses
+lignes de sous-total ROLLUP). Tranches de durée confirmées par
+l'utilisateur : 0-30 / 31-60 / 61-90 / 91-180 / 181-360 / plus de 360
+jours (bornes incluses des deux côtés, sur DUREE_JOURS).
 """
 
 from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Optional
 
 import pandas as pd
 import streamlit as st
 
 from db import fetch_df
+from export_excel import build_excel_with_recap
 from extractions.base import Extraction
 from extractions.reference_data import (
     dates_arrete_comptes_debiteurs_cached,
@@ -168,6 +180,110 @@ def get_comptes_debiteurs(filters: ComptesDebiteursFilters) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=_COLONNES_FINALES)
     return df[_COLONNES_FINALES]
+
+
+# ---------------------------------------------------------------------------
+# Récap (feuille "Récap" de l'export Excel)
+# ---------------------------------------------------------------------------
+
+# Tranches de durée (en jours, bornes incluses des deux côtés) confirmées
+# par l'utilisateur le 31/12/2026 pour le récap — DUREE_JOURS est la durée
+# depuis le passage en débiteur (voir _BASE_SQL ci-dessus).
+_TRANCHES_DUREE: list[tuple[int, Optional[int], str]] = [
+    (0, 30, "0 à 30 jours"),
+    (31, 60, "31 à 60 jours"),
+    (61, 90, "61 à 90 jours"),
+    (91, 180, "91 à 180 jours"),
+    (181, 360, "181 à 360 jours"),
+    (361, None, "Plus de 360 jours"),
+]
+
+_COL_RECAP_NB_COMPTES = "Nombre de comptes"
+_COL_RECAP_MONTANT = "Solde débiteur total"
+
+
+def _tranche_duree(duree_jours) -> str:
+    """Tranche de durée correspondant à DUREE_JOURS, pour le récap."""
+    if pd.isna(duree_jours):
+        return "(Non renseigné)"
+    valeur = int(duree_jours)
+    for borne_min, borne_max, libelle in _TRANCHES_DUREE:
+        if borne_max is None:
+            if valeur >= borne_min:
+                return libelle
+        elif borne_min <= valeur <= borne_max:
+            return libelle
+    return "(Non renseigné)"
+
+
+def _construire_blocs_recap(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
+    """
+    Construit les 4 tableaux empilés de la feuille "Récap" à partir du
+    résultat déjà filtré : nombre de comptes + solde débiteur total, par
+    tranche de durée (ordre fixe des tranches, pas trié par montant), puis
+    par mutuelle, par agence, par bureau (triés par montant décroissant)
+    — sans tableau croisé entre ces dimensions (même principe que la
+    feuille Récap de l'État des provisions).
+    """
+    colonnes_vide = {
+        _COL_RECAP_NB_COMPTES: pd.Series(dtype="int64"),
+        _COL_RECAP_MONTANT: pd.Series(dtype="float64"),
+    }
+    if df.empty:
+        return [
+            ("TOTAL PAR TRANCHE DE DURÉE", pd.DataFrame({"Tranche de durée": [], **colonnes_vide})),
+            ("TOTAL PAR MUTUELLE", pd.DataFrame({"Mutuelle": [], **colonnes_vide})),
+            ("TOTAL PAR AGENCE", pd.DataFrame({"Agence": [], **colonnes_vide})),
+            ("TOTAL PAR BUREAU", pd.DataFrame({"Bureau": [], **colonnes_vide})),
+        ]
+
+    df = df.copy()
+    df["_TRANCHE"] = df["DUREE_JOURS"].apply(_tranche_duree)
+
+    total_general_comptes = len(df)
+    total_general_montant = float(df["SLD_DEBITEUR"].sum())
+
+    def _ligne_totale(colonne: str) -> pd.DataFrame:
+        return pd.DataFrame({
+            colonne: ["TOTAL GÉNÉRAL"],
+            _COL_RECAP_NB_COMPTES: [total_general_comptes],
+            _COL_RECAP_MONTANT: [total_general_montant],
+        })
+
+    ordre_tranches = {libelle: i for i, (_, _, libelle) in enumerate(_TRANCHES_DUREE)}
+    par_tranche = (
+        df.groupby("_TRANCHE", as_index=False)
+        .agg(**{
+            _COL_RECAP_NB_COMPTES: ("_TRANCHE", "count"),
+            _COL_RECAP_MONTANT: ("SLD_DEBITEUR", "sum"),
+        })
+        .rename(columns={"_TRANCHE": "Tranche de durée"})
+    )
+    par_tranche["_ordre"] = (
+        par_tranche["Tranche de durée"].map(ordre_tranches).fillna(len(_TRANCHES_DUREE))
+    )
+    par_tranche = par_tranche.sort_values("_ordre").drop(columns="_ordre")
+    par_tranche = pd.concat([par_tranche, _ligne_totale("Tranche de durée")], ignore_index=True)
+
+    def _total_par(colonne_source: str, nom_colonne: str) -> pd.DataFrame:
+        bloc = (
+            df.assign(**{colonne_source: df[colonne_source].fillna("(Non renseigné)")})
+            .groupby(colonne_source, as_index=False)
+            .agg(**{
+                _COL_RECAP_NB_COMPTES: (colonne_source, "count"),
+                _COL_RECAP_MONTANT: ("SLD_DEBITEUR", "sum"),
+            })
+            .rename(columns={colonne_source: nom_colonne})
+            .sort_values(_COL_RECAP_MONTANT, ascending=False)
+        )
+        return pd.concat([bloc, _ligne_totale(nom_colonne)], ignore_index=True)
+
+    return [
+        ("TOTAL PAR TRANCHE DE DURÉE", par_tranche),
+        ("TOTAL PAR MUTUELLE", _total_par("NOM_MUTUELLE", "Mutuelle")),
+        ("TOTAL PAR AGENCE", _total_par("NOM_AGENCE", "Agence")),
+        ("TOTAL PAR BUREAU", _total_par("NOM_BUREAU", "Bureau")),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -324,3 +440,25 @@ class ComptesDebiteursExtraction(Extraction):
 
     def excel_filename(self, filters: ComptesDebiteursFilters) -> str:
         return f"comptes_debiteurs_{filters.date_arrete:%Y%m%d}.xlsx"
+
+    def build_excel_export(self, df: pd.DataFrame, filters: ComptesDebiteursFilters) -> BytesIO:
+        """
+        Classeur Excel avec une feuille "Récap" en plus de la feuille de
+        détail habituelle (demande de l'utilisateur, 31/12/2026) : 4 petits
+        tableaux empilés (nombre de comptes + solde débiteur total par
+        tranche de durée, par mutuelle, par agence, par bureau), construits
+        directement depuis `df` — pas de requête SQL séparée, le résultat
+        de cette extraction ne contenant pas de lignes de sous-total à
+        exclure (contrairement à l'État des provisions et son ROLLUP).
+        """
+        blocs = _construire_blocs_recap(df)
+        return build_excel_with_recap(
+            df,
+            recap_blocs=blocs,
+            column_labels=self.column_labels,
+            montant_cols=self.montant_cols,
+            date_cols=self.date_cols,
+            total_cols=self.total_cols,
+            sheet_name=self.label,
+            recap_montant_cols={_COL_RECAP_MONTANT},
+        )
